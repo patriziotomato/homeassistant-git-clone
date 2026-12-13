@@ -40,12 +40,32 @@ Stated here so you can check whether a finding contradicts it:
   databases, logs and caches are excluded from every sync profile through a
   managed block in `.git/info/exclude`. That block cannot be switched off, and
   it is re-established on every start and before every commit.
+- The block is not the only guard, because a `.gitignore` outranks it: after
+  staging, the app removes every newly added path the exclusions cover from the
+  commit, whatever a `.gitignore` says.
+- `secrets.yaml`, `.storage/`, `.cloud/`, `.ssh/` and `.git-credentials` are
+  never tracked. If the repository contains them, the app proposes their
+  removal, never commits their content, and refuses to merge a branch that
+  adds or changes them — a merge would overwrite the local files.
+- The app's API has no login of its own. It accepts connections from the
+  Supervisor's ingress proxy only (plus loopback inside its own container), so
+  other add-ons on the internal network cannot reach it.
+- Git runs with hooks and `core.fsmonitor` disabled, so neither can be planted
+  through the configuration directory's `.git` folder. Other settings in that
+  folder's `config` are still honoured — see the note below.
 
 **One consequence worth knowing:** `/data` is part of Home Assistant's add-on
 backups, so your GitHub token is inside every backup that includes this app —
 including backups uploaded to cloud storage. That is what makes a restore work,
 and it matches how other add-ons store credentials, but treat those backups
 accordingly.
+
+**A known limit:** the `.git` folder lives in the configuration directory,
+which everything with write access to `/config` can modify. Hooks and
+`core.fsmonitor` are switched off, but git reads other settings from
+`.git/config` that can run commands or redirect traffic. Whoever can write
+`/config` already controls Home Assistant; treat that access as access to the
+GitHub token as well.
 
 ## Out of scope
 

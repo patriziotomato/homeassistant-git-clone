@@ -268,8 +268,11 @@ git_ops.commit_and_push(None, REPO, "Sync: automations.yaml", PROFILE_OA)
 exclude_file = CONFIG / ".git" / "info" / "exclude"
 exclude_file.unlink()
 (CONFIG / "sensors.yaml").write_text("[]\n")
+raw = sh("git", "-C", str(CONFIG), "status", "--porcelain")
+check("lost exclude file: git itself would offer secrets", "secrets.yaml" in raw, raw)
 paths = [c["path"] for c in git_ops.local_changes()]
-check("lost exclude file exposes secrets", "secrets.yaml" in paths, str(paths))
+check("lost exclude file: secrets are still not offered as changes",
+      "secrets.yaml" not in paths and not any(p.startswith(".storage") for p in paths), str(paths))
 sha = git_ops.commit_and_push(None, REPO, "Sync: sensors.yaml", PROFILE_OA)
 check("commit succeeds after the exclude file was lost", sha is not None)
 check("safety block restored by the commit",
@@ -323,6 +326,234 @@ check("a local-only file is not a deletion",
 check("coupling again is not blocked either",
       git_ops.couple(None, REPO2) == "coupled")
 git_ops.CONFIG_DIR = str(CONFIG)
+
+REMOTE = ["-c", "user.name=Remote", "-c", "user.email=r@x"]
+
+
+def remote_tree(bare, branch="ha-sync"):
+    return sh("git", "-C", str(bare), "ls-tree", "-r", "--name-only", branch).splitlines()
+
+
+check("every credential path is also a safety exclusion",
+      set(git_ops.SECRET_PATHS) <= set(git_ops.ALWAYS_EXCLUDE))
+
+# 11) A .gitignore outranks .git/info/exclude. `!secrets.yaml` — or the usual
+#     allow-list spelling, `*` followed by `!*.yaml` — re-includes what the
+#     managed block excludes, and `add -A` would push it. The block has to
+#     hold regardless.
+git_ops.apply_excludes(PROFILE_OA)
+check("tree clean before the .gitignore test", git_ops.local_changes() == [],
+      str(git_ops.local_changes()))
+(CONFIG / "home-assistant_v2.db").write_text("sqlite payload")
+(CONFIG / "private").mkdir()
+(CONFIG / "private" / "secrets.yaml").write_text("nested: SUPERSECRET\n")
+spaced = CONFIG / "meine notizen"
+spaced.mkdir()
+(spaced / "secrets.yaml").write_text("spaced: SUPERSECRET\n")
+(CONFIG / ".gitignore").write_text("!secrets.yaml\n!.storage/\n!*.db\n")
+raw = sh("git", "-C", str(CONFIG), "status", "--porcelain", "-uall")
+check("premise: the .gitignore makes git offer the secrets",
+      "secrets.yaml" in raw and ".storage/auth" in raw and "home-assistant_v2.db" in raw, raw)
+entries = git_ops.local_changes()
+check("negating .gitignore: only the .gitignore itself is a change",
+      entries == [{"state": "??", "path": ".gitignore"}], str(entries))
+sha = git_ops.commit_and_push(None, REPO, "Sync: .gitignore", PROFILE_OA)
+check("negating .gitignore: the commit goes through", sha is not None)
+tree = remote_tree(BARE)
+check("negating .gitignore: .gitignore reached the remote", ".gitignore" in tree, str(tree))
+check("negating .gitignore: no secrets.yaml on the remote, at any depth",
+      not any(p.endswith("secrets.yaml") for p in tree), str(tree))
+check("negating .gitignore: no .storage on the remote",
+      not any(p.startswith(".storage/") for p in tree), str(tree))
+check("negating .gitignore: no database on the remote",
+      "home-assistant_v2.db" not in tree, str(tree))
+check("negating .gitignore: tree counts as clean afterwards",
+      git_ops.local_changes() == [], str(git_ops.local_changes()))
+check("negating .gitignore: nothing left to commit",
+      git_ops.commit_and_push(None, REPO, "Sync: nichts", PROFILE_OA) is None)
+check("negating .gitignore: local files untouched",
+      (CONFIG / "secrets.yaml").read_text() == "api_key: SUPERSECRET\n"
+      and (CONFIG / ".storage" / "auth").read_text() == "{}")
+
+(CONFIG / ".gitignore").write_text("*\n!*.yaml\n!.gitignore\n")
+(CONFIG / "groups.yaml").write_text("{}\n")
+paths = sorted(c["path"] for c in git_ops.local_changes())
+check("allow-list .gitignore: secrets.yaml is not offered, real YAML is",
+      paths == [".gitignore", "groups.yaml"], str(paths))
+git_ops.commit_and_push(None, REPO, "Sync: groups.yaml", PROFILE_OA)
+tree = remote_tree(BARE)
+check("allow-list .gitignore: real change pushed, secrets.yaml not",
+      "groups.yaml" in tree and "secrets.yaml" not in tree, str(tree))
+
+(CONFIG / ".gitignore").unlink()
+(CONFIG / "home-assistant_v2.db").unlink()
+(CONFIG / "private" / "secrets.yaml").unlink()
+(CONFIG / "private").rmdir()
+(spaced / "secrets.yaml").unlink()
+spaced.rmdir()
+git_ops.commit_and_push(None, REPO, "Sync: .gitignore entfernt", PROFILE_OA)
+check("tree clean after the .gitignore test", git_ops.local_changes() == [],
+      str(git_ops.local_changes()))
+
+# 12) main gains tracked credential files. Git treats ignored files as
+#     expendable: the merge would overwrite the local secrets.yaml and
+#     .storage/auth with whatever main says. Nothing may be merged.
+sh("git", "-C", str(WORK), "fetch", "origin", "main")
+sh("git", "-C", str(WORK), "reset", "--hard", "origin/main")
+(WORK / "secrets.yaml").write_text("api_key: FROM-MAIN\n")
+(WORK / ".storage").mkdir()
+(WORK / ".storage" / "auth").write_text('{"planted": true}')
+(WORK / "notify.yaml").write_text("[]\n")
+sh("git", "-C", str(WORK), *REMOTE, "add", "-A")
+sh("git", "-C", str(WORK), *REMOTE, "commit", "-m", "Zugangsdaten auf main")
+sh("git", "-C", str(WORK), "push", "origin", "main")
+git_ops.fetch(None, REPO)
+head_before = git_ops.head_sha()
+try:
+    git_ops.integrate(None, REPO)
+    check("main with credentials is not merged", False, "no GitError raised")
+except git_ops.GitError as err:
+    check("main with credentials is not merged", err.kind == "protected_incoming", err.kind)
+    check("the credential paths are reported",
+          err.paths == [".storage/auth", "secrets.yaml"], str(err.paths))
+check("refused merge left HEAD alone", git_ops.head_sha() == head_before)
+check("local secrets.yaml not overwritten",
+      (CONFIG / "secrets.yaml").read_text() == "api_key: SUPERSECRET\n",
+      (CONFIG / "secrets.yaml").read_text())
+check("local .storage/auth not overwritten",
+      (CONFIG / ".storage" / "auth").read_text() == "{}")
+check("nothing else of that commit arrived either", not (CONFIG / "notify.yaml").exists())
+
+# …and taking them out of the repository again is all it takes.
+sh("git", "-C", str(WORK), "rm", "-q", "-r", "secrets.yaml", ".storage")
+sh("git", "-C", str(WORK), *REMOTE, "commit", "-m", "Zugangsdaten wieder entfernt")
+sh("git", "-C", str(WORK), "push", "origin", "main")
+git_ops.fetch(None, REPO)
+result = git_ops.integrate(None, REPO)
+check("integrate resumes once main is clean", result == "ok", result)
+check("the rest of main arrived", (CONFIG / "notify.yaml").exists())
+check("local credentials survived the whole episode",
+      (CONFIG / "secrets.yaml").read_text() == "api_key: SUPERSECRET\n"
+      and (CONFIG / ".storage" / "auth").read_text() == "{}")
+
+# 13) A repository that already tracks secrets.yaml when it is coupled — an
+#     older setup, or a template with a placeholder in it. After the mixed
+#     reset the real file is a plain modification, and the first commit would
+#     push it.
+BARE3 = TMP / "github3.git"
+CONFIG3 = TMP / "config3"
+WORK3 = TMP / "work3"
+sh("git", "init", "--bare", "-b", "main", str(BARE3))
+sh("git", "clone", str(BARE3), str(WORK3))
+(WORK3 / "configuration.yaml").write_text("default_config:\n")
+(WORK3 / "secrets.yaml").write_text("api_key: PLACEHOLDER\n")
+sh("git", "-C", str(WORK3), *REMOTE, "add", "-A")
+sh("git", "-C", str(WORK3), *REMOTE, "commit", "-m", "init")
+sh("git", "-C", str(WORK3), "push", "origin", "main")
+CONFIG3.mkdir()
+(CONFIG3 / "configuration.yaml").write_text("default_config:\nlogger:\n")
+(CONFIG3 / "secrets.yaml").write_text("api_key: REALSECRET\n")
+
+git_ops.CONFIG_DIR = str(CONFIG3)
+REPO3 = {**REPO, "clone_url": str(BARE3)}
+check("legacy repo couples", git_ops.couple(None, REPO3) == "coupled")
+git_ops.apply_excludes(PROFILE_OA)
+check("tracked secrets.yaml is taken out of the index",
+      git_ops.untrack_secrets() == ["secrets.yaml"])
+entries = sorted(git_ops.local_changes(), key=lambda c: c["path"])
+check("its removal is the pending change, not its content",
+      entries == [{"state": "M", "path": "configuration.yaml"},
+                  {"state": "D", "path": "secrets.yaml"}], str(entries))
+try:
+    git_ops.integrate(None, REPO3)
+    check("no merge while the removal is uncommitted", False, "no GitError raised")
+except git_ops.GitError as err:
+    check("no merge while the removal is uncommitted", err.kind == "dirty", err.kind)
+sha = git_ops.commit_and_push(None, REPO3, "Sync: Erststand", PROFILE_OA)
+check("legacy repo: first commit pushed", sha is not None)
+check("legacy repo: sync branch proposes removing secrets.yaml",
+      "secrets.yaml" not in remote_tree(BARE3), str(remote_tree(BARE3)))
+leak = subprocess.run(["git", "-C", str(BARE3), "grep", "-q", "REALSECRET", "ha-sync"],
+                      capture_output=True).returncode
+check("legacy repo: the real secret never reached the remote", leak == 1, str(leak))
+check("legacy repo: local secrets.yaml untouched",
+      (CONFIG3 / "secrets.yaml").read_text() == "api_key: REALSECRET\n")
+(CONFIG3 / "secrets.yaml").write_text("api_key: REALSECRET-2\n")
+check("legacy repo: editing the secret is no change", git_ops.local_changes() == [],
+      str(git_ops.local_changes()))
+
+# main still carries the placeholder. The checkout in realign_after_merge()
+# would write it over the real file — refuse.
+try:
+    git_ops.realign_after_merge(None, REPO3)
+    check("realign refuses while main tracks a credential file", False, "no GitError raised")
+except git_ops.GitError as err:
+    check("realign refuses while main tracks a credential file",
+          err.kind == "protected_incoming", err.kind)
+check("realign refusal left the secret alone",
+      (CONFIG3 / "secrets.yaml").read_text() == "api_key: REALSECRET-2\n")
+
+# main unchanged since the common ancestor: merging it is harmless, the
+# removal on our side simply stands.
+(WORK3 / "scripts.yaml").write_text("{}\n")
+sh("git", "-C", str(WORK3), *REMOTE, "add", "-A")
+sh("git", "-C", str(WORK3), *REMOTE, "commit", "-m", "Skripte")
+sh("git", "-C", str(WORK3), "push", "origin", "main")
+git_ops.fetch(None, REPO3)
+result = git_ops.integrate(None, REPO3)
+check("legacy repo: unrelated main commit merges", result == "ok", result)
+check("legacy repo: secret survived the merge",
+      (CONFIG3 / "secrets.yaml").read_text() == "api_key: REALSECRET-2\n")
+check("legacy repo: secrets.yaml stays untracked after the merge",
+      "secrets.yaml" not in sh("git", "-C", str(CONFIG3), "ls-files").splitlines())
+
+# main edits the tracked placeholder: that is a write to a credential path.
+(WORK3 / "secrets.yaml").write_text("api_key: EDITED-ON-MAIN\n")
+sh("git", "-C", str(WORK3), *REMOTE, "add", "-A")
+sh("git", "-C", str(WORK3), *REMOTE, "commit", "-m", "Secret auf main geändert")
+sh("git", "-C", str(WORK3), "push", "origin", "main")
+git_ops.fetch(None, REPO3)
+try:
+    git_ops.integrate(None, REPO3)
+    check("legacy repo: an edit of the secret on main is refused", False, "no GitError raised")
+except git_ops.GitError as err:
+    check("legacy repo: an edit of the secret on main is refused",
+          err.kind == "protected_incoming" and err.paths == ["secrets.yaml"],
+          f"{err.kind} {err.paths}")
+
+# main finally drops the file: a removal is safe to take over.
+sh("git", "-C", str(WORK3), "rm", "-q", "secrets.yaml")
+sh("git", "-C", str(WORK3), *REMOTE, "commit", "-m", "Secret aus dem Repo entfernt")
+sh("git", "-C", str(WORK3), "push", "origin", "main")
+git_ops.fetch(None, REPO3)
+result = git_ops.integrate(None, REPO3)
+check("legacy repo: removal on main merges", result == "ok", result)
+check("legacy repo: local secret still there after the removal on main",
+      (CONFIG3 / "secrets.yaml").read_text() == "api_key: REALSECRET-2\n")
+git_ops.CONFIG_DIR = str(CONFIG)
+
+# 14) /config/.git is writable by everything that can write /config. A hook
+#     or an fsmonitor command planted there must not run inside the app.
+hook_marker = TMP / "hook-ran"
+fsmonitor_marker = TMP / "fsmonitor-ran"
+hook = CONFIG / ".git" / "hooks" / "pre-commit"
+hook.parent.mkdir(exist_ok=True)
+hook.write_text(f"#!/bin/sh\ntouch '{hook_marker}'\n")
+hook.chmod(0o755)
+sh("git", "-C", str(CONFIG), "config", "core.fsmonitor",
+   f"sh -c \"touch '{fsmonitor_marker}'; false\"")
+(CONFIG / "hardening.yaml").write_text("{}\n")
+subprocess.run(["git", "-C", str(CONFIG), "status"], capture_output=True)
+check("premise: plain git does run the planted fsmonitor", fsmonitor_marker.exists())
+fsmonitor_marker.unlink()
+paths = [c["path"] for c in git_ops.local_changes()]
+check("change visible with fsmonitor disabled", "hardening.yaml" in paths, str(paths))
+sha = git_ops.commit_and_push(None, REPO, "Sync: hardening.yaml", PROFILE_OA)
+check("commit goes through with hooks disabled", sha is not None)
+check("planted fsmonitor command did not run", not fsmonitor_marker.exists())
+check("planted pre-commit hook did not run", not hook_marker.exists())
+sh("git", "-C", str(CONFIG), "config", "--unset", "core.fsmonitor")
+hook.unlink()
 
 print()
 print("FAILED: " + (", ".join(FAILED) if FAILED else "none"))

@@ -112,6 +112,24 @@ re-writes its managed block on every start and before every commit, so a
 `.git/info/exclude` lost to a restored backup cannot quietly switch the
 exclusions off — and hand edits between the markers do not survive.
 
+Your `.gitignore` cannot switch them off either. Git itself lets a
+`.gitignore` override `.git/info/exclude` — `!secrets.yaml` does it, and so
+does the usual allow-list spelling, `*` followed by `!*.yaml` — so the app
+checks every commit and leaves excluded files out of it regardless.
+
+The credential files — `secrets.yaml`, `.storage/`, `.cloud/`, `.ssh/`,
+`.git-credentials` — are stricter still: the app never keeps them tracked.
+
+- **Your repository already contains one** (an older setup, a template with a
+  placeholder): the next sync pull request proposes removing it from the
+  repository. The file in your configuration directory stays as it is, and
+  its content is never committed. The repository's history keeps the old
+  versions — replace those credentials.
+- **main adds or changes one**: merging it would overwrite your local file,
+  so changes from main are not applied until the file has been removed from
+  the repository on GitHub. A notification names the files; afterwards the
+  sync continues on its own.
+
 ## GitHub token
 
 The wizard asks for a personal access token. Which kind you need depends on
@@ -156,7 +174,8 @@ unreleased state, and the build takes several minutes on small hardware.
 
 No add-on options yet — everything is configured in the panel. The app maps
 your Home Assistant configuration directory read-write and serves its panel
-through ingress.
+through ingress — and only through ingress: connections from anywhere else on
+the internal add-on network are refused.
 
 Its Supervisor role is `homeassistant`: enough for the configuration check,
 the restart and the notification service, and nothing beyond that — it cannot

@@ -1,5 +1,34 @@
 # Changelog
 
+## 1.1.1
+
+- **Security:** the panel now answers only Home Assistant ingress. Until now
+  every other add-on on the same instance could reach the app directly,
+  without logging in, and do everything the panel can do — replace the GitHub
+  token, point the configuration at a different repository, restart Home
+  Assistant. Opening the panel works exactly as before.
+- **Security:** the built-in safety exclusions now hold against your own
+  `.gitignore`. A line that re-includes excluded files — `!secrets.yaml`, or
+  the common allow-list spelling `*` followed by `!*.yaml` — used to override
+  them, and `secrets.yaml` or `.storage/` were committed and pushed like any
+  other file. They are now kept out of every commit, whatever a `.gitignore`
+  says. If yours contains such lines, check the repository and its history for
+  these files and replace the credentials that were in them.
+- **Security:** `secrets.yaml`, `.storage/`, `.cloud/`, `.ssh/` and
+  `.git-credentials` are no longer synchronised even when the repository
+  already contains them. A copy in the repository used to be treated like any
+  other file: your local edits were pushed, and a version on main overwrote
+  the local one without asking. If your repository carries such files, the
+  next sync pull request proposes removing them from it — the files in your
+  configuration directory are not touched. The repository's history still
+  holds the old versions, so replace those credentials.
+- When main adds or changes one of these files, changes from main are not
+  applied until the files have been removed from the repository on GitHub. A
+  Home Assistant notification names them; afterwards the sync continues on its
+  own.
+- Git hooks and file-monitor commands placed in the configuration directory's
+  `.git` folder no longer run inside the app, where the GitHub token lives.
+
 ## 1.1.0
 
 - The *Incoming from main* card can now be triggered by hand: **Check for

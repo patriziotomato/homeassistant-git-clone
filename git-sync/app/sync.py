@@ -37,6 +37,7 @@ DEFAULT_SETTINGS = {
 NOTIFY_CONFLICT_ID = "git_sync_conflict"
 NOTIFY_PR_ID = "git_sync_pr_waiting"
 NOTIFY_RESTART_ID = "git_sync_restart"
+NOTIFY_PROTECTED_ID = "git_sync_protected"
 
 # Adaptive polling: after something happens, watch closely for a while, then
 # fall back to the user's idle interval.
@@ -142,6 +143,9 @@ def couple(force_remote: bool = False, confirm_deletions: bool = False) -> dict:
     state = git_ops.couple(token, repo, force_remote=force_remote,
                            confirm_deletions=confirm_deletions)
     git_ops.apply_excludes(profile)
+    # main may already carry secrets.yaml & co. — from here on they are not
+    # tracked, so the first commit cannot push the local ones on top.
+    git_ops.untrack_secrets()
     git_ops.write_lockfile(profile)
     store.update(coupled_at=int(time.time()))
     return {"coupling": state}
@@ -163,6 +167,7 @@ def reassert_excludes() -> bool:
     if restored:
         LOG.warning("Safety exclusions were missing or outdated in "
                     ".git/info/exclude — restored on startup")
+    git_ops.untrack_secrets()
     return restored
 
 
@@ -188,6 +193,7 @@ def commit_now(message: str | None) -> dict:
     # message. Both are no-ops while the block is intact.
     if profile:
         git_ops.apply_excludes(profile)
+    git_ops.untrack_secrets()
     changes = git_ops.local_changes()
     if not changes and not message:
         return {"committed": None}
@@ -250,6 +256,45 @@ def _notify_conflict(active: bool, settings: dict) -> None:
         )
     elif not active:
         ha.dismiss(NOTIFY_CONFLICT_ID)
+
+
+def _notify_protected(paths: list[str], settings: dict) -> None:
+    """Edge-triggered notification: main touches files that are never synced.
+
+    Not behind a setting like the others — taking changes from main over has
+    stopped, and only removing those files from the repository starts it
+    again. Nobody finds that out from a log line.
+    """
+    state = store.load().get("notify_state", {})
+    active = bool(paths)
+    if active == bool(state.get("protected")):
+        return
+    state["protected"] = active
+    store.update(notify_state=state)
+    if not active:
+        ha.dismiss(NOTIFY_PROTECTED_ID)
+        return
+    language = settings.get("language")
+    files = ", ".join(paths[:5])
+    if len(paths) > 5:
+        files += i18n.t(language, "commit.more", count=len(paths) - 5)
+    ha.notify(
+        NOTIFY_PROTECTED_ID,
+        i18n.t(language, "notify.protected.title"),
+        i18n.t(language, "notify.protected.body", files=files),
+    )
+
+
+def _integrate(token: str, repo: dict, settings: dict) -> str:
+    """git_ops.integrate() plus the notification for its one refusal."""
+    try:
+        result = git_ops.integrate(token, repo)
+    except git_ops.GitError as err:
+        if err.kind == "protected_incoming":
+            _notify_protected(err.paths, settings)
+        raise
+    _notify_protected([], settings)
+    return result
 
 
 def _check_pr_reminder(token: str, repo: dict, settings: dict) -> None:
@@ -403,10 +448,11 @@ def pull_now() -> dict:
     token, repo, _, settings = _ctx()
     git_ops.fetch(token, repo)
     _mark_checked()
+    git_ops.untrack_secrets()
     if git_ops.local_changes():
         commit_now(None)  # commit-first keeps merges clean
     before = git_ops.tree_hash()
-    result = git_ops.integrate(token, repo)
+    result = _integrate(token, repo, settings)
     begin_fast_poll()  # the user is syncing right now — stay close for a while
     if result == "ok":
         store.update(last_pull=int(time.time()))
@@ -420,6 +466,7 @@ def pull_now() -> dict:
 
 def merge_now(message: str | None = None) -> dict:
     token, repo, _, settings = _ctx()
+    git_ops.untrack_secrets()
     if git_ops.local_changes():
         commit_now(None)
     pr = gh.find_open_pr(token, repo["full_name"], repo["sync_branch"])
@@ -505,6 +552,7 @@ async def poller():
         try:
             token, repo, profile, settings = _ctx()
             if token and repo and profile and git_ops.coupling_state(repo) == "coupled":
+                await asyncio.to_thread(git_ops.untrack_secrets)
                 changes = await asyncio.to_thread(git_ops.local_changes)
                 now = time.time()
                 observe_changes(changes, now)
@@ -518,7 +566,15 @@ async def poller():
                     dirty = bool(await asyncio.to_thread(git_ops.local_changes))
                     if behind and not dirty:
                         before = git_ops.tree_hash()
-                        result = await asyncio.to_thread(git_ops.integrate, token, repo)
+                        try:
+                            result = await asyncio.to_thread(_integrate, token, repo, settings)
+                        except git_ops.GitError as err:
+                            if err.kind != "protected_incoming":
+                                raise
+                            # Expected until the files are gone from main —
+                            # one line per poll, not a stack trace.
+                            LOG.warning("Not applying main: %s", err.detail)
+                            result = "protected"
                         if result == "ok":
                             # Activity begets activity: having just taken
                             # something over, look again soon.

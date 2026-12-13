@@ -47,6 +47,14 @@ TEXTS = {
             "einen Fehler: {message}. Bitte vor einem Neustart korrigieren."
         ),
         "notify.check_failed.see_panel": "siehe Panel",
+        "notify.protected.title": "Git Sync: Geschützte Dateien auf main",
+        "notify.protected.body": (
+            "Der Main-Branch ändert Dateien, die Git Sync nie überträgt: {files}. "
+            "Damit sie deine lokalen Zugangsdaten nicht überschreiben, werden "
+            "Änderungen aus main nicht mehr übernommen, bis diese Dateien auf "
+            "GitHub aus dem Repository entfernt sind — danach geht es "
+            "automatisch weiter."
+        ),
     },
     "en": {
         "pr.title": "Sync: local changes from Home Assistant",
@@ -82,6 +90,14 @@ TEXTS = {
             "an error: {message}. Please fix it before restarting."
         ),
         "notify.check_failed.see_panel": "see the panel",
+        "notify.protected.title": "Git Sync: protected files on main",
+        "notify.protected.body": (
+            "The main branch changes files that Git Sync never transfers: {files}. "
+            "To keep them from overwriting your local credentials, changes from "
+            "main are no longer applied until these files have been removed from "
+            "the repository on GitHub — everything continues automatically "
+            "afterwards."
+        ),
     },
 }
 

@@ -11,16 +11,16 @@ it for local development.
 import asyncio
 import logging
 import os
-import subprocess
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import Body, FastAPI, HTTPException
-from fastapi.responses import FileResponse
+from fastapi import Body, FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse
 
 import gh
 import git_ops
 import i18n
+import ingress
 import store
 import sync
 
@@ -47,6 +47,22 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="Git Sync", docs_url=None, redoc_url=None, lifespan=lifespan)
+
+
+@app.middleware("http")
+async def ingress_only(request: Request, call_next):
+    """Turn away everything that does not come through ingress (see ingress.py).
+
+    /api/health stays open: it answers the Supervisor's watchdog, says
+    nothing beyond "ok", and a watchdog locked out by mistake would restart
+    the app in a loop.
+    """
+    peer = request.client.host if request.client else None
+    if request.url.path != "/api/health" and not ingress.trusted(peer):
+        LOG.warning("Rejected %s %s from %s — the API only answers Home Assistant ingress",
+                    request.method, request.url.path, peer or "an unknown address")
+        return JSONResponse({"detail": "ingress_only"}, status_code=403)
+    return await call_next(request)
 
 # Sync profiles: which file groups end up in git. "apps_mode" is the
 # custom_components/ handling — "lockfile" records names & versions only.
@@ -182,7 +198,8 @@ def set_profile(payload: dict = Body(...)) -> dict:
 
 def _git_error(err: git_ops.GitError) -> HTTPException:
     LOG.warning("Git error (%s): %s", err.kind, err.detail or "-")
-    status = {"remote_mismatch": 409, "dirty": 409, "config_missing": 500}.get(err.kind, 500)
+    status = {"remote_mismatch": 409, "dirty": 409, "protected_incoming": 409,
+              "config_missing": 500}.get(err.kind, 500)
     return HTTPException(status_code=status, detail=err.kind)
 
 
@@ -409,17 +426,14 @@ def github_gitignore(repo: str, ref: str) -> dict:
 # ---------------------------------------------------------------- git status
 
 def _git(*args: str) -> tuple[int, str]:
-    """Run git against CONFIG_DIR, returning (exit code, stripped stdout)."""
-    try:
-        result = subprocess.run(
-            ["git", "-C", CONFIG_DIR, *args],
-            capture_output=True,
-            text=True,
-            timeout=15,
-        )
-    except (OSError, subprocess.TimeoutExpired) as err:
-        return 1, str(err)
-    return result.returncode, result.stdout.strip()
+    """Run git against CONFIG_DIR, returning (exit code, stripped stdout).
+
+    Through git_ops, so the status page runs git under the same hardening as
+    everything else — a plain `git status` is enough to trigger a planted
+    fsmonitor command.
+    """
+    code, out, err = git_ops._git(*args, timeout=15)
+    return code, out or (err if code != 0 else "")
 
 
 @app.get("/api/health")
