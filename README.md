@@ -152,6 +152,9 @@ pip install -r requirements.txt
 CONFIG_DIR=/path/to/some/repo uvicorn server:app --port 8099
 ```
 
+The API only answers the Supervisor's ingress proxy and loopback, so open it
+as `http://127.0.0.1:8099` — a request to the machine's LAN address gets a 403.
+
 Build the container image locally:
 
 ```bash
@@ -165,14 +168,15 @@ python3 tests/test_git_ops.py   # the whole git engine against a local bare repo
 python3 tests/test_i18n.py      # German/English dictionaries stay in sync
 python3 tests/test_sync.py      # the auto-commit quiet period, on a fake clock
 python3 tests/test_store.py     # the persisted state and its schema version
+python3 tests/test_ingress.py   # who may talk to the API
 ```
 
-All four suites run in CI on every push and pull request, next to a
+All five suites run in CI on every push and pull request, next to a
 `home-assistant/builder` test build for all supported architectures. The green
-badge means exactly those four passed: the git engine, the translation
-dictionaries, the quiet-period timer and the state file. The FastAPI
-endpoints, the panel and the GitHub client have no automated coverage — they
-are still checked by hand.
+badge means exactly those five passed: the git engine, the translation
+dictionaries, the quiet-period timer, the state file and the ingress check.
+The FastAPI endpoints, the panel and the GitHub client have no automated
+coverage — they are still checked by hand.
 
 ## License
 

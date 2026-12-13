@@ -13,6 +13,7 @@ the repository's .git/config.
 """
 
 import base64
+import fnmatch
 import json
 import logging
 import os
@@ -51,6 +52,20 @@ ALWAYS_EXCLUDE = [
     "esphome/secrets.yaml",
 ]
 
+# The part of ALWAYS_EXCLUDE that holds credentials. For these, "excluded" is
+# not enough: an exclude file only keeps *untracked* files out, and a
+# .gitignore outranks it. So they are additionally never allowed in the index
+# (see untrack_secrets) and never taken over from a remote branch (see
+# incoming_secrets). Deliberately the narrow list — the wide patterns above
+# ("*.log*", "image/") also match harmless files a repository may track.
+SECRET_PATHS = [
+    "secrets.yaml",
+    ".storage/",
+    ".cloud/",
+    ".ssh/",
+    ".git-credentials",
+]
+
 GROUP_PATHS = {
     "core": ["configuration.yaml", "automations.yaml", "scripts.yaml", "scenes.yaml"],
     "blueprints": ["blueprints/", "dashboards/"],
@@ -64,14 +79,22 @@ MARK_END = "# <<< git-sync managed block"
 LOCKFILE = "custom_components.lock.json"
 COMMIT_IDENT = ["-c", "user.name=Git Sync", "-c", "user.email=git-sync@addon.local"]
 
+# /config/.git is writable by everything that can write /config — the file
+# editor, Samba, any integration. A hook or an fsmonitor command planted there
+# would run inside this container, next to the GitHub token. Command-line
+# settings outrank the repository's own config, so neither can be switched
+# back on from there.
+HARDENING = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"]
+
 
 class GitError(Exception):
     def __init__(self, kind: str, detail: str = "", paths: list[str] | None = None):
         super().__init__(detail or kind)
         self.kind = kind
         self.detail = detail
-        # Only "would_delete" carries these: the paths the first sync PR would
-        # propose removing, so the panel can show them instead of a bare code.
+        # "would_delete": the paths the first sync PR would propose removing,
+        # so the panel can show them instead of a bare code.
+        # "protected_incoming": the credential paths a remote branch touches.
         self.paths = paths or []
 
 
@@ -87,7 +110,7 @@ def _auth_args(token: str | None) -> list[str]:
 
 def _git(*args: str, token: str | None = None, timeout: int = 120,
          strip: bool = True) -> tuple[int, str, str]:
-    cmd = ["git", "-C", CONFIG_DIR, "-c", f"safe.directory={CONFIG_DIR}"]
+    cmd = ["git", "-C", CONFIG_DIR, "-c", f"safe.directory={CONFIG_DIR}", *HARDENING]
     cmd += _auth_args(token)
     cmd += list(args)
     try:
@@ -102,6 +125,47 @@ def _must(*args: str, token: str | None = None, timeout: int = 120) -> str:
     if code != 0:
         raise GitError("git_failed", f"git {' '.join(args[:3])}…: {err or out}")
     return out
+
+
+def _matches(path: str, patterns: list[str]) -> bool:
+    """Would one of `patterns` ignore `path`? gitignore semantics, as far as
+    the lists above use them: a pattern without a slash matches at any depth,
+    one with a slash is anchored at the root, a trailing slash means
+    "directories only" — and whatever sits below a match is matched too.
+
+    `path` is relative to the configuration directory; a trailing slash marks
+    a directory (git status reports untracked directories that way).
+    """
+    parts = path.rstrip("/").split("/")
+    # Every component but the last is known to be a directory.
+    directories = parts if path.endswith("/") else parts[:-1]
+    for pattern in patterns:
+        dir_only = pattern.endswith("/")
+        body = pattern.rstrip("/")
+        if "/" in body:
+            anchor = body.split("/")
+            pool = directories if dir_only else parts
+            if len(pool) >= len(anchor) and all(
+                    fnmatch.fnmatchcase(part, want) for part, want in zip(parts, anchor)):
+                return True
+        elif any(fnmatch.fnmatchcase(part, body) for part in (directories if dir_only else parts)):
+            return True
+    return False
+
+
+def is_excluded(path: str) -> bool:
+    """Covered by the built-in safety exclusions?"""
+    return _matches(path, ALWAYS_EXCLUDE)
+
+
+def is_secret(path: str) -> bool:
+    """One of the credential paths that must never be tracked?"""
+    return _matches(path, SECRET_PATHS)
+
+
+def _literal(paths: list[str]) -> list[str]:
+    """Pathspecs that mean exactly these paths, whatever characters they hold."""
+    return [f":(literal){path}" for path in paths]
 
 
 def is_repo() -> bool:
@@ -284,15 +348,148 @@ def write_lockfile(profile: dict) -> bool:
     return True
 
 
-def local_changes() -> list[dict]:
-    # Unstripped: an unstaged modification (" M …") in the first line starts
-    # with a space — stripping it would shift the columns and eat the first
-    # character of the path.
-    code, out, _ = _git("status", "--porcelain", strip=False)
+def _status() -> list[tuple[str, str]]:
+    """(XY, path) per entry of `git status`.
+
+    NUL-separated, so paths arrive as they are — the line format quotes
+    anything with a space or an umlaut in it, and a quoted path matches no
+    pattern. Unstripped: an unstaged modification (" M …") starts with a
+    space, and stripping it would shift the columns.
+    """
+    code, out, _ = _git("status", "--porcelain", "-z", strip=False)
     if code != 0:
         return []
-    return [{"state": line[:2].strip() or "??", "path": line[3:]}
-            for line in out.splitlines() if line]
+    fields = out.split("\0")
+    entries = []
+    index = 0
+    while index < len(fields):
+        field = fields[index]
+        index += 1
+        if len(field) < 4:
+            continue
+        if field[0] in "RC":
+            index += 1  # a staged rename/copy carries its origin as an extra field
+        entries.append((field[:2], field[3:]))
+    return entries
+
+
+def _only_excluded(directory: str) -> bool:
+    """Does an untracked directory hold nothing but excluded files?
+
+    Git reports an untracked directory as one entry. When a .gitignore
+    re-includes excluded files, such a directory can consist of nothing the
+    app would ever commit — and would keep the tree looking dirty for good.
+    """
+    code, out, _ = _git("ls-files", "--others", "--exclude-standard", "-z", "--",
+                        *_literal([directory]), strip=False)
+    files = [path for path in out.split("\0") if path]
+    return code == 0 and bool(files) and all(is_excluded(path) for path in files)
+
+
+def local_changes() -> list[dict]:
+    """What the next commit would carry.
+
+    Not simply `git status`: a .gitignore outranks .git/info/exclude, so a
+    line like `!*.yaml` (the usual way to write an allow-list) or
+    `!secrets.yaml` makes git offer files the safety exclusions cover.
+    commit_and_push() never commits those — so they are not changes, and
+    listing them would leave the tree "dirty" forever, which blocks
+    auto-pull. A credential path that is still tracked only shows up once
+    untrack_secrets() has staged its removal: that removal is the change.
+    """
+    changes = []
+    for xy, path in _status():
+        if xy == "??":
+            if is_excluded(path) or (path.endswith("/") and _only_excluded(path)):
+                continue
+        elif is_secret(path) and "D" not in xy:
+            continue
+        changes.append({"state": xy.strip() or "??", "path": path})
+    return changes
+
+
+def _tracked_secrets(*args: str) -> list[str]:
+    """Credential paths among the NUL-separated output of a listing command."""
+    code, out, _ = _git(*args, strip=False)
+    if code != 0:
+        return []
+    return [path for path in out.split("\0") if path and is_secret(path)]
+
+
+def untrack_secrets() -> list[str]:
+    """Take credential paths out of the index; returns what was removed.
+
+    The exclusions only keep *untracked* files out. A repository that already
+    carries secrets.yaml — an older setup, a template with a placeholder, a
+    commit somebody pushed to main — has it tracked, and from then on every
+    local edit of the real file would be committed and pushed like any other
+    change. So these paths are never left in the index: the file on disk is
+    untouched, the next commit records the removal, and the sync PR proposes
+    taking the file out of the repository.
+    """
+    with LOCK:
+        tracked = _tracked_secrets("ls-files", "-z")
+        for start in range(0, len(tracked), 200):
+            # --cached: the index only. -f is needed when the staged content
+            # differs from both HEAD and the file; it never touches the file.
+            _must("rm", "--cached", "-f", "-q", "--ignore-unmatch", "--",
+                  *_literal(tracked[start:start + 200]))
+        if tracked:
+            LOG.warning("Stopped tracking %d protected path(s): %s",
+                        len(tracked), ", ".join(tracked[:10]))
+        return tracked
+
+
+def _scrub_index() -> None:
+    """After `add -A`: nothing protected may be left staged.
+
+    This is the guarantee behind "never transferred". The managed block in
+    .git/info/exclude is the first line of defence, but a .gitignore can
+    negate it — so the index itself is checked: no credential path at all,
+    and no newly added path the safety exclusions cover.
+    """
+    untrack_secrets()
+    code, out, _ = _git("diff", "--cached", "--name-status", "--no-renames", "-z", strip=False)
+    if code != 0:
+        raise GitError("git_failed", "staged changes could not be inspected")
+    fields = out.split("\0")
+    added = [path for status, path in zip(fields[0::2], fields[1::2])
+             if status == "A" and is_excluded(path)]
+    for start in range(0, len(added), 200):
+        _must("reset", "-q", "--", *_literal(added[start:start + 200]))
+    if added:
+        LOG.warning("Kept %d excluded path(s) out of the commit — a .gitignore "
+                    "re-includes them: %s", len(added), ", ".join(added[:10]))
+
+
+def incoming_secrets(ref: str) -> list[str]:
+    """Credential paths that merging `ref` would write into /config.
+
+    Git treats ignored files as expendable: a merge that brings a tracked
+    secrets.yaml or .storage/auth silently overwrites the local one — with
+    whatever the remote branch says. Three dots: what `ref` changed since the
+    common ancestor, which is what a merge takes over. A removal is fine —
+    by then the path is no longer tracked here (untrack_secrets), so the
+    merge leaves the local file alone.
+    """
+    code, out, _ = _git("diff", "--name-status", "--no-renames", "-z", f"HEAD...{ref}",
+                        strip=False)
+    if code != 0:
+        # No common ancestor: compare the trees themselves instead.
+        code, out, _ = _git("diff", "--name-status", "--no-renames", "-z", "HEAD", ref,
+                            strip=False)
+        if code != 0:
+            return []
+    fields = out.split("\0")
+    return sorted(path for status, path in zip(fields[0::2], fields[1::2])
+                  if status != "D" and is_secret(path))
+
+
+def _refuse_incoming_secrets(ref: str) -> None:
+    paths = incoming_secrets(ref)
+    if paths:
+        raise GitError("protected_incoming", f"{ref} touches {', '.join(paths[:10])}",
+                       paths=paths)
 
 
 def commit_and_push(token: str, repo_cfg: dict, message: str, profile: dict) -> str | None:
@@ -306,10 +503,14 @@ def commit_and_push(token: str, repo_cfg: dict, message: str, profile: dict) -> 
         if apply_excludes(profile):
             LOG.warning("Safety exclusions were missing or outdated in "
                         ".git/info/exclude — restored before committing")
+        untrack_secrets()
         write_lockfile(profile)
         if not local_changes():
             return None
         _must("add", "-A")
+        _scrub_index()
+        if _git("diff", "--cached", "--quiet")[0] == 0:
+            return None  # everything that was staged turned out to be protected
         _must(*COMMIT_IDENT, "commit", "-m", message)
         sha = _must("rev-parse", "--short", "HEAD")
         _must("push", "-u", "origin", repo_cfg["sync_branch"], token=token, timeout=300)
@@ -388,6 +589,9 @@ def integrate(token: str, repo_cfg: dict) -> str:
     Returns ok | conflict. A dirty tree must be committed by the caller
     first (commit early is the whole philosophy).
 
+    Raises GitError("protected_incoming") when a remote branch would write a
+    credential path (secrets.yaml, .storage/, …) — nothing is merged then.
+
     A merge that would bring no content — identical trees, diverged history,
     the signature of a squash-merged PR — is skipped: it would only write an
     empty merge commit that re-imports the already-merged commits into the
@@ -396,6 +600,9 @@ def integrate(token: str, repo_cfg: dict) -> str:
     sync = repo_cfg["sync_branch"]
     main = repo_cfg["main_branch"]
     with LOCK:
+        # A credential path that is still tracked becomes a staged removal
+        # here — a change like any other, to be committed before merging.
+        untrack_secrets()
         if local_changes():
             raise GitError("dirty", "uncommitted changes")
         # GitHub-side updates of the PR branch (e.g. a conflict resolved in
@@ -410,11 +617,13 @@ def integrate(token: str, repo_cfg: dict) -> str:
                     _git("push", f"--force-with-lease={sync}:{remote_sync}",
                          "origin", sync, token=token, timeout=300)
             else:
+                _refuse_incoming_secrets(f"origin/{sync}")
                 merge_code, _, err = _git(*COMMIT_IDENT, "merge", "--no-edit", f"origin/{sync}")
                 if merge_code != 0:
                     _git("merge", "--abort")
                     return "conflict"
         # …then main itself.
+        _refuse_incoming_secrets(f"origin/{main}")
         if _tree_of(f"origin/{main}") == tree_hash() and not _is_ancestor(f"origin/{main}", "HEAD"):
             # Same content as main, diverged history: our commits arrived
             # there as a squash — restart the branch from main.
@@ -437,6 +646,17 @@ def realign_after_merge(token: str, repo_cfg: dict) -> None:
     main = repo_cfg["main_branch"]
     with LOCK:
         _must("fetch", "origin", main, token=token, timeout=300)
+        # The checkout below makes /config look like main, and the stash
+        # around it resets the tree to HEAD in between — either would
+        # overwrite or delete a local credential file that one of the two
+        # still tracks. Refuse; the next pull sorts it out through integrate(),
+        # which knows how to untrack first.
+        tracked = sorted(set(_tracked_secrets("ls-tree", "-r", "-z", "--name-only", "HEAD")
+                             + _tracked_secrets("ls-tree", "-r", "-z", "--name-only",
+                                                f"origin/{main}")))
+        if tracked:
+            raise GitError("protected_incoming",
+                           f"{main} or HEAD tracks {', '.join(tracked[:10])}", paths=tracked)
         stashed = False
         if local_changes():
             _must("stash", "push", "-u", "-m", "git-sync: realign")

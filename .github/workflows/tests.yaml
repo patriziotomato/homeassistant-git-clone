@@ -29,3 +29,6 @@ jobs:
 
       - name: Persisted state
         run: python3 tests/test_store.py
+
+      - name: API answers ingress only
+        run: python3 tests/test_ingress.py
